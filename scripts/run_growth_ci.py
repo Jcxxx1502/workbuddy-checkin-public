@@ -121,6 +121,9 @@ def _sanitize_payload(raw_obj, check_only, returncode):
             k: gr[k] for k in ("result", "report", "credits_gained", "energy", "streak_days", "remaining_credits", "idle", "needs_attention")
             if k in gr
         }
+    if isinstance(raw_obj.get("growth"), str) and raw_obj["growth"].strip():
+        # 成长中心一句话战报（旅行/礼物/任务/盲盒），脚本自身已脱敏
+        safe["growth_report"] = raw_obj["growth"].strip()[:600]
     if isinstance(raw_obj.get("pending_activities"), list):
         safe["pending_activities"] = [
             {k: item[k] for k in ("title", "reward_credit") if isinstance(item, dict) and k in item}
@@ -159,6 +162,42 @@ def _write_summary(summary_path, safe_res, check_only):
         f.write("\n".join(lines))
 
 
+def _dispatch_notify(cfg, title, body):
+    """调用 workbuddy_checkin 的通知分发；返回脱敏后的通道结果（不含任何密钥/URL）。
+
+    兼容不同版本：优先 _dispatch_channels，其次 dispatch_notify；异常不外抛，
+    通知失败绝不影响已成功的签到结果。
+    """
+    fn = getattr(wb_ci, "_dispatch_channels", None) or getattr(wb_ci, "dispatch_notify", None)
+    if fn is None:
+        print("通知通道不可用：未找到分发函数")
+        return []
+    try:
+        raw = fn(cfg, title, body) or []
+    except Exception:
+        print("通知结果：发送异常（不影响签到结果）")
+        return []
+    safe = []
+    for item in raw:
+        name, _, status = str(item).partition(":")
+        safe.append(name + (":" + status if status.isdigit() else ":error"))
+    print("通知结果：" + (", ".join(safe) or "无"))
+    return safe
+
+
+def _notify_body(safe_res):
+    lines = []
+    if safe_res.get("report"):
+        lines.append("- **签到**：" + str(safe_res["report"]))
+    if safe_res.get("growth_report"):
+        lines.append("- **成长中心**：" + str(safe_res["growth_report"]))
+    if safe_res.get("remaining_credits") is not None:
+        lines.append("- **剩余可用积分**：" + str(safe_res["remaining_credits"]))
+    if safe_res.get("streak_days") is not None:
+        lines.append("- **连续签到**：" + str(safe_res["streak_days"]) + " 天")
+    return "\n".join(lines) or "（无详细说明）"
+
+
 def _send_notification(safe_res, check_only):
     if check_only:
         return
@@ -167,15 +206,14 @@ def _send_notification(safe_res, check_only):
         return
     ok = bool(safe_res.get("ok"))
     needs_att = bool(safe_res.get("needs_attention"))
-    report = safe_res.get("report") or ""
     if not ok or needs_att:
         title = "⚠️ WorkBuddy 云端自动领积分异常"
-        body = f"### ⚠️ WorkBuddy 云端自动领积分异常\n\n{report}\n"
-        wb_ci.dispatch_notify(cfg, title, body)
+        body = "### ⚠️ WorkBuddy 云端自动领积分异常\n\n" + _notify_body(safe_res) + "\n"
+        _dispatch_notify(cfg, title, body)
     elif cfg.get("success_notify"):
         title = "✅ WorkBuddy 签到与小熊旅行已执行"
-        body = f"### ✅ WorkBuddy 云端满血战报\n\n{report}\n"
-        wb_ci.dispatch_notify(cfg, title, body)
+        body = "### ✅ WorkBuddy 云端满血战报\n\n" + _notify_body(safe_res) + "\n"
+        _dispatch_notify(cfg, title, body)
 
 
 def main():
