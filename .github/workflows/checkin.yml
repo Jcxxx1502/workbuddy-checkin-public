@@ -12,10 +12,17 @@ name: WorkBuddy 每日自动签到与成长中心
 
 on:
   schedule:
-    # GitHub Actions 使用 UTC 时间：
-    # 每天北京时间 09:17（UTC 01:17）运行一次：领每日签到 + 成长中心 + 收旅行礼物/补派
-    # 避开整点（GitHub 定时任务在整点最拥堵，延迟可达数十分钟甚至被丢弃）
+    # GitHub Actions 使用 UTC 时间，全部避开整点（整点最拥堵，延迟甚至被丢弃）：
+    #   主运行  ：北京时间 09:17（UTC 01:17）—— 正常日子只跑这一次
+    #   兜底 1  ：北京时间 12:17（UTC 04:17）
+    #   兜底 2  ：北京时间 16:17（UTC 08:17）
+    #   兜底 3  ：北京时间 21:17（UTC 13:17）
+    # 兜底触发时会先执行 scripts/guard_daily_run.py 检查：当天已有成功的定时运行则直接跳过，
+    # 因此正常情况下每天只会真正执行一次、只推送一条 Bark。
     - cron: '17 1 * * *'
+    - cron: '17 4 * * *'
+    - cron: '17 8 * * *'
+    - cron: '17 13 * * *'
   workflow_dispatch:
     inputs:
       check_only:
@@ -30,6 +37,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   checkin:
@@ -51,7 +59,24 @@ jobs:
       - name: 检出仓库
         uses: actions/checkout@v4
 
+      - name: 兜底守卫（当天已成功运行则跳过）
+        id: guard
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          python3 scripts/guard_daily_run.py
+          rc=$?
+          set -e
+          if [ "$rc" = "1" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "本次为兜底触发，当天已成功执行过，跳过后面的签到步骤"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 检查凭据是否已配置
+        if: steps.guard.outputs.skip != 'true'
         run: |
           if [ -n "$WB_REFRESH_TOKEN" ]; then
             echo "✓ 凭据已配置：WB_REFRESH_TOKEN（长效令牌，推荐；内容不外显）"
@@ -64,19 +89,23 @@ jobs:
           echo "✓ 接口域名：${WB_DOMAIN:-（默认 www.workbuddy.cn）}"
 
       - name: 设置 Python
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
       - name: 生成推送配置（可选）
+        if: steps.guard.outputs.skip != 'true'
         run: |
           python scripts/gen_notify_config.py "$HOME/.workbuddy/scripts/notify_config.json"
 
       - name: 环境自检（只读）
+        if: steps.guard.outputs.skip != 'true'
         run: python scripts/workbuddy_checkin.py --diagnose
 
       - name: 执行每日签到 + 成长中心（小小熊旅行 / 礼物 / 任务 / 盲盒）
         id: growth
+        if: steps.guard.outputs.skip != 'true'
         run: |
           ARGS=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.check_only }}" = "true" ]; then
@@ -90,7 +119,7 @@ jobs:
           exit $rc
 
       - name: 失败时终止任务（触发 GitHub 失败通知）
-        if: steps.growth.outcome != 'success'
+        if: steps.guard.outputs.skip != 'true' && steps.growth.outcome != 'success'
         run: |
           echo "::error::签到或成长中心任务未成功（退出码 ${{ steps.growth.outputs.growth_exit_code }}），请查看上方日志与摘要"
           exit 1
